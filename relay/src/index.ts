@@ -52,11 +52,12 @@ export default {
 
     const isWebSocket = request.method === "GET" && url.pathname === "/connect";
     const isEnrollment = request.method === "POST" && url.pathname === "/enroll";
+    const isAgentStatus = request.method === "GET" && url.pathname === "/agent/status";
     const isPoll = (
       (request.method === "GET" && url.pathname === "/poll/recv")
       || (request.method === "POST" && url.pathname === "/poll/send")
     );
-    if (!isWebSocket && !isPoll && !isEnrollment) {
+    if (!isWebSocket && !isPoll && !isEnrollment && !isAgentStatus) {
       return json({ ok: false, error: "not_found" }, 404);
     }
 
@@ -69,7 +70,7 @@ export default {
     // Resolve the role before authenticating: the two roles hold different
     // credentials. An agent token is scoped to agent duties only.
     const tunnel = url.searchParams.get("tunnel") ?? "";
-    const role = isEnrollment ? "client" : isPoll ? "agent" : url.searchParams.get("role");
+    const role = isEnrollment || isAgentStatus ? "client" : isPoll ? "agent" : url.searchParams.get("role");
     if (!TUNNEL_RE.test(tunnel) || (role !== "agent" && role !== "client")) {
       return json({ ok: false, error: "invalid_parameters" }, 400);
     }
@@ -81,6 +82,7 @@ export default {
     }
 
     const room = env.TUNNELS.getByName(tunnel);
+    if (isAgentStatus) return json({ connected: await room.agentWebSocketConnected() });
     if (isEnrollment) {
       const digest = request.headers.get("x-relay-agent-digest") ?? "";
       if (!SHA256_RE.test(digest)) return json({ ok: false, error: "invalid_digest" }, 400);
@@ -94,6 +96,10 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 export class TunnelRoom extends DurableObject<Env> {
+  agentWebSocketConnected(): boolean {
+    return this.ctx.getWebSockets("agent").some(socket => socket.readyState === WebSocket.OPEN);
+  }
+
   enrollAgent(digest: string): Promise<boolean> {
     const bytes = new Uint8Array(digest.length / 2);
     for (let index = 0; index < bytes.length; index += 1) {
