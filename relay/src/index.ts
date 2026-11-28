@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 interface Env {
   /** Controller-only credential. Opens tunnel clients and may also present as an agent. */
-  RELAY_TOKEN: string;
+  RELAY_TOKEN?: string;
   /**
    * Agent-only credential handed to the sandbox. It can register the tunnel
    * agent but can never act as a client, so a VM that leaks it cannot open an
@@ -85,7 +85,8 @@ export default {
     // Client traffic proves the controller credential here. Agent traffic is
     // authorized inside the tunnel's Durable Object, where the pinned token
     // lives, so this handler cannot decide it.
-    if (role === "client" && !(env.RELAY_TOKEN !== "" && await sameSecret(suppliedToken, env.RELAY_TOKEN))) {
+    const controllerCredential = env.RELAY_TOKEN ?? "";
+    if (role === "client" && !(controllerCredential !== "" && await sameSecret(suppliedToken, controllerCredential))) {
       return json({ ok: false, error: "unauthorized" }, 401);
     }
 
