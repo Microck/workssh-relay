@@ -10,6 +10,17 @@ export const CLOUD = "https://codex-cloud-backend.chatgpt.com";
 export const RUNTIMES = "https://codex-cloud-environments.chatgpt.com";
 export const CLOUDFLARE = "https://api.cloudflare.com/client/v4";
 
+export function recordAgentTokenDigest(result, item) {
+  if (item?.type !== "commandExecution" || item.exitCode !== 0) return;
+  const output = item.aggregatedOutput ?? "";
+  for (const [, digest] of output.matchAll(/^WORKSSH_AGENT_TOKEN_SHA256=([a-f0-9]{64})\r?$/gm)) {
+    if (result.agentTokenDigest && result.agentTokenDigest !== digest) {
+      throw new Error("Cloud task reported inconsistent agent token digests");
+    }
+    result.agentTokenDigest = digest;
+  }
+}
+
 export class ApiError extends Error {
   constructor(method, url, status, payload) {
     super(`${method} ${url.pathname}: HTTP ${status}: ${JSON.stringify(payload)}`);
@@ -167,6 +178,7 @@ export class CloudConnection {
     if (event.method === "item/completed") {
       const item = params.item;
       if (item?.type === "agentMessage") result.message = item.text;
+      recordAgentTokenDigest(result, item);
       const output = item?.type === "agentMessage" ? item.text : item?.type === "commandExecution" ? item.aggregatedOutput : "";
       const match = output?.match(/HOST_PUBLIC_KEY=(ssh-ed25519\s+[A-Za-z0-9+/=]+)/);
       if (match) {

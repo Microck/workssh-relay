@@ -80,6 +80,22 @@ test("conflicting host keys fail pending observation and future calls", async (t
   await assert.rejects(connection.wait("vm-a", "turn-a"), /inconsistent host keys/);
 });
 
+test("agent enrollment uses the digest from a successful command on the setup turn", async (t) => {
+  const { connection, peer } = await socketPair(t);
+  const digest = "a".repeat(64);
+  const digestLine = (value) => `WORKSSH_AGENT_TOKEN_SHA256=${value}`;
+  const observation = connection.wait("vm", "setup");
+  const send = (item, turnId = "setup") => peer.send(JSON.stringify({
+    method: "item/completed", params: { threadId: "vm", turnId, item },
+  }));
+  send({ type: "agentMessage", text: digestLine("b".repeat(64)) });
+  send({ type: "commandExecution", exitCode: 1, aggregatedOutput: digestLine("c".repeat(64)) });
+  send({ type: "commandExecution", exitCode: 0, aggregatedOutput: digestLine("d".repeat(64)) }, "other");
+  send({ type: "commandExecution", exitCode: 0, aggregatedOutput: digestLine(digest) });
+  peer.send(JSON.stringify(completed("vm", "setup")));
+  assert.equal((await observation).agentTokenDigest, digest);
+});
+
 test("a disconnected observation fails instead of waiting for a new event", async (t) => {
   const { connection, peer } = await socketPair(t);
   const closed = once(connection.socket, "close");
