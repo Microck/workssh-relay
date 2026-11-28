@@ -1,7 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 
 interface Env {
+  /** Controller-only credential. Opens tunnel clients and may also present as an agent. */
   RELAY_TOKEN: string;
+  /**
+   * Agent-only credential handed to the sandbox. It can register the tunnel
+   * agent but can never act as a client, so a VM that leaks it cannot open an
+   * SSH session into any box on this worker.
+   */
+  RELAY_AGENT_TOKEN?: string;
   TUNNELS: DurableObjectNamespace<TunnelRoom>;
 }
 
@@ -66,14 +73,22 @@ export default {
     }
 
     const suppliedToken = request.headers.get("x-relay-token") ?? "";
-    if (!env.RELAY_TOKEN || !(await sameSecret(suppliedToken, env.RELAY_TOKEN))) {
-      return json({ ok: false, error: "unauthorized" }, 401);
-    }
 
+    // Resolve the role before authenticating: the two roles hold different
+    // credentials. An agent token is scoped to agent duties only.
     const tunnel = url.searchParams.get("tunnel") ?? "";
     const role = isPoll ? "agent" : (url.searchParams.get("role") ?? "");
     if (!TUNNEL_RE.test(tunnel) || (role !== "agent" && role !== "client")) {
       return json({ ok: false, error: "invalid_parameters" }, 400);
+    }
+
+    const agentCredential = env.RELAY_AGENT_TOKEN ?? "";
+    const authorized = role === "agent"
+      ? (agentCredential !== "" && await sameSecret(suppliedToken, agentCredential))
+        || (env.RELAY_TOKEN !== "" && await sameSecret(suppliedToken, env.RELAY_TOKEN))
+      : env.RELAY_TOKEN !== "" && await sameSecret(suppliedToken, env.RELAY_TOKEN);
+    if (!authorized) {
+      return json({ ok: false, error: "unauthorized" }, 401);
     }
 
     const room = env.TUNNELS.getByName(tunnel);

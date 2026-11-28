@@ -143,7 +143,7 @@ async function deployRelay(code) {
   const config = JSON.parse(fs.readFileSync(path.join(root, "relay/wrangler.jsonc"), "utf8"));
   form.append("metadata", JSON.stringify({
     main_module: "index.js", compatibility_date: config.compatibility_date,
-    bindings: [{ type: "durable_object_namespace", name: "TUNNELS", class_name: "TunnelRoom" }, { type: "secret_text", name: "RELAY_TOKEN", text: state.relayToken }],
+    bindings: [{ type: "durable_object_namespace", name: "TUNNELS", class_name: "TunnelRoom" }, { type: "secret_text", name: "RELAY_TOKEN", text: state.relayToken }, { type: "secret_text", name: "RELAY_AGENT_TOKEN", text: state.agentToken ?? state.relayToken }],
     exports: { TunnelRoom: { type: "durable-object", storage: "sqlite" } },
   }));
   form.append("index.js", new Blob([code], { type: "application/javascript+module" }), "index.js");
@@ -194,7 +194,7 @@ async function up(count) {
   state.vaultPending = true;
   save();
   const vault = await cloud("POST", "/v1/personal-secrets", {
-    namespace: "not_sensitive", secrets: [{ name: state.variableName, env_var: state.variableName, value: state.relayToken, target: { type: "environment_config_ids", ids: [state.configId] } }],
+    namespace: "not_sensitive", secrets: [{ name: state.variableName, env_var: state.variableName, value: state.agentToken, target: { type: "environment_config_ids", ids: [state.configId] } }],
   });
   state.vaultId = vault.secrets[0].id;
   state.vaultPending = false;
@@ -232,6 +232,8 @@ export function setupCommand(vm, restarting, session = state) {
   if (!restarting && session.variableName !== `WORKSSH_${path.basename(vm.scratch).split("-")[1]?.toUpperCase()}`) throw new Error("Scratch root does not carry the session secret identity");
   const installation = restarting ? [] : [
     `workssh_secret_var="${secretVariable}"`,
+    // The value is the agent-scoped token, not the controller credential: it
+    // can register this tunnel's agent but never open a client session.
     `workssh_secret=$(printenv "$workssh_secret_var" || true)`,
     `if [ -z "$workssh_secret" ]; then echo vault_var_present=false; exit 1; fi`,
     `echo vault_var_present=true`,
@@ -728,7 +730,9 @@ async function main() {
   if (command === "up") {
     fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
     fs.mkdirSync(directory, { mode: 0o700 });
-    state = { version: 1, id: crypto.randomBytes(12).toString("hex"), model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, phase: "creating", vms: [], relayToken: crypto.randomBytes(32).toString("hex") };
+    // The controller keeps RELAY_TOKEN; the sandbox only ever receives the
+    // agent-scoped token, so the stronger credential never enters the VM.
+    state = { version: 1, id: crypto.randomBytes(12).toString("hex"), model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, phase: "creating", vms: [], relayToken: crypto.randomBytes(32).toString("hex"), agentToken: crypto.randomBytes(32).toString("hex") };
     state.configName = `WorkSSH ${state.id}`;
     state.variableName = `WORKSSH_${state.id.toUpperCase()}`;
     state.workerName = `workssh-${state.id}`;
