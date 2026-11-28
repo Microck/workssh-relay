@@ -143,7 +143,7 @@ async function deployRelay(code) {
   const config = JSON.parse(fs.readFileSync(path.join(root, "relay/wrangler.jsonc"), "utf8"));
   form.append("metadata", JSON.stringify({
     main_module: "index.js", compatibility_date: config.compatibility_date,
-    bindings: [{ type: "durable_object_namespace", name: "TUNNELS", class_name: "TunnelRoom" }, { type: "secret_text", name: "RELAY_TOKEN", text: state.relayToken }, { type: "secret_text", name: "RELAY_AGENT_TOKEN", text: state.agentToken ?? state.relayToken }],
+    bindings: [{ type: "durable_object_namespace", name: "TUNNELS", class_name: "TunnelRoom" }, { type: "secret_text", name: "RELAY_TOKEN", text: state.relayToken }],
     exports: { TunnelRoom: { type: "durable-object", storage: "sqlite" } },
   }));
   form.append("index.js", new Blob([code], { type: "application/javascript+module" }), "index.js");
@@ -183,22 +183,14 @@ async function up(count) {
   const config = await cloud("POST", "/v1/environment-configs", {
     name: state.configName, repositories: [{ repository_id: repositoryId, ref: "main" }],
     network_policy: { type: "unrestricted" }, share_settings: "private", start_onboarding: false,
-    runtime_requirements: [{ source: { type: "user_provided" }, optional: false, delivery: { type: "direct_environment_variable", variable_name: state.variableName } }],
   });
   state.configId = config.id;
   state.configPending = false;
   save();
-  const readback = await cloud("GET", `/v1/environment-configs/${segment(state.configId)}`);
-  if (!readback.runtime_requirements?.some((r) => r.delivery?.variable_name === state.variableName)) throw new Error("Initial published config did not retain the secure variable requirement");
   checkInterrupted();
-  state.vaultPending = true;
-  save();
-  const vault = await cloud("POST", "/v1/personal-secrets", {
-    namespace: "not_sensitive", secrets: [{ name: state.variableName, env_var: state.variableName, value: state.agentToken, target: { type: "environment_config_ids", ids: [state.configId] } }],
-  });
-  state.vaultId = vault.secrets[0].id;
-  state.vaultPending = false;
-  save();
+  // No vault secret is provisioned. The sandbox generates its own relay token
+  // and the worker pins it per tunnel on first use, so no credential has to be
+  // delivered into the VM and nothing sensitive crosses the command boundary.
   const socket = await rpc();
   for (let index = 1; index <= count; index++) {
     checkInterrupted();
@@ -228,16 +220,14 @@ export function setupCommand(vm, restarting, session = state) {
   // the long per-session secret name. A run mistyped one character of
   // WORKSSH_<SESSION_ID> and `set -u` aborted before installation. Derive the
   // name from the scratch root instead: /tmp/workssh-<session id>-<index>.
-  const secretVariable = `WORKSSH_$(printf %s "\${WORKSSH_SETUP_SCRATCH##*/}" | cut -d- -f2 | tr a-f A-F)`;
-  if (!restarting && session.variableName !== `WORKSSH_${path.basename(vm.scratch).split("-")[1]?.toUpperCase()}`) throw new Error("Scratch root does not carry the session secret identity");
   const installation = restarting ? [] : [
-    `workssh_secret_var="${secretVariable}"`,
-    // The value is the agent-scoped token, not the controller credential: it
-    // can register this tunnel's agent but never open a client session.
-    `workssh_secret=$(printenv "$workssh_secret_var" || true)`,
-    `if [ -z "$workssh_secret" ]; then echo vault_var_present=false; exit 1; fi`,
-    `echo vault_var_present=true`,
-    `export WORKSSH_RELAY_TOKEN="$workssh_secret"`,
+    // The sandbox mints its own relay token, so nothing is read from the
+    // environment and no credential is delivered into the VM. The worker pins
+    // this value for the tunnel on first use.
+    `WORKSSH_RELAY_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n')`,
+    `if [ "\${#WORKSSH_RELAY_TOKEN}" -lt 64 ]; then echo token_generated=false; exit 1; fi`,
+    `echo token_generated=true`,
+    `export WORKSSH_RELAY_TOKEN`,
     `export WORKSSH_WORKER_URL=${quote(session.workerUrl)} WORKSSH_TUNNEL_ID=${quote(vm.tunnelId)} WORKSSH_PUBLIC_KEY=${quote(session.publicKey)} WORKSSH_STATE_DIR="$WORKSSH_SETUP_SCRATCH/state"`,
     `mkdir -p -- "$WORKSSH_SETUP_SCRATCH"`,
     `export npm_config_cache="$WORKSSH_SETUP_SCRATCH/npm-cache" npm_config_userconfig="$WORKSSH_SETUP_SCRATCH/npm-user" npm_config_globalconfig="$WORKSSH_SETUP_SCRATCH/npm-global"`,
@@ -732,7 +722,7 @@ async function main() {
     fs.mkdirSync(directory, { mode: 0o700 });
     // The controller keeps RELAY_TOKEN; the sandbox only ever receives the
     // agent-scoped token, so the stronger credential never enters the VM.
-    state = { version: 1, id: crypto.randomBytes(12).toString("hex"), model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, phase: "creating", vms: [], relayToken: crypto.randomBytes(32).toString("hex"), agentToken: crypto.randomBytes(32).toString("hex") };
+    state = { version: 1, id: process.env.WORKSSH_SESSION_ID || crypto.randomBytes(12).toString("hex"), model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, phase: "creating", vms: [], relayToken: crypto.randomBytes(32).toString("hex") };
     state.configName = `WorkSSH ${state.id}`;
     state.variableName = `WORKSSH_${state.id.toUpperCase()}`;
     state.workerName = `workssh-${state.id}`;

@@ -82,12 +82,10 @@ export default {
       return json({ ok: false, error: "invalid_parameters" }, 400);
     }
 
-    const agentCredential = env.RELAY_AGENT_TOKEN ?? "";
-    const authorized = role === "agent"
-      ? (agentCredential !== "" && await sameSecret(suppliedToken, agentCredential))
-        || (env.RELAY_TOKEN !== "" && await sameSecret(suppliedToken, env.RELAY_TOKEN))
-      : env.RELAY_TOKEN !== "" && await sameSecret(suppliedToken, env.RELAY_TOKEN);
-    if (!authorized) {
+    // Client traffic proves the controller credential here. Agent traffic is
+    // authorized inside the tunnel's Durable Object, where the pinned token
+    // lives, so this handler cannot decide it.
+    if (role === "client" && !(env.RELAY_TOKEN !== "" && await sameSecret(suppliedToken, env.RELAY_TOKEN))) {
       return json({ ok: false, error: "unauthorized" }, 401);
     }
 
@@ -97,8 +95,31 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 export class TunnelRoom extends DurableObject<Env> {
+  /**
+   * Agent credentials are pinned per tunnel. The sandbox mints its own token
+   * and the first agent to present one claims the slot, so no secret ever has
+   * to be delivered into the VM. A controller-managed RELAY_AGENT_TOKEN still
+   * works and is pinned on first use as well.
+   */
+  private async agentAuthorized(supplied: string): Promise<boolean> {
+    const pinned = await this.ctx.storage.get<string>("agent-token");
+    if (pinned) return sameSecret(supplied, pinned);
+    const expected = this.env.RELAY_AGENT_TOKEN ?? "";
+    if (expected !== "" && await sameSecret(supplied, expected)) {
+      await this.ctx.storage.put("agent-token", supplied);
+      return true;
+    }
+    if (supplied.length < 32) return false;
+    await this.ctx.storage.put("agent-token", supplied);
+    return true;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const agentPath = url.pathname.startsWith("/poll/") || url.searchParams.get("role") === "agent";
+    if (agentPath && !(await this.agentAuthorized(request.headers.get("x-relay-token") ?? ""))) {
+      return json({ ok: false, error: "unauthorized" }, 401);
+    }
     if (url.pathname === "/poll/recv" && request.method === "GET") {
       return this.pollReceive();
     }
