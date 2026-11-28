@@ -321,6 +321,7 @@ async function finishSetup(vm) {
       throw error;
     }
   }
+  checkInterrupted();
   const marker = `WORKSSH_READY_${state.id}_${vm.index}`;
   const output = await run("ssh", ["-T", ...sshArgs(vm), `printf '%s' ${quote(marker)}`], { timeout: 40_000 });
   if (!output.includes(marker)) throw new Error(`VM ${vm.index} SSH readiness challenge failed`);
