@@ -303,6 +303,24 @@ async function finishSetup(vm) {
   vm.agentDeadline = result.agentProcess.deadline;
   delete vm.pendingAgentDeadline;
   save();
+  if (!vm.readyAt) {
+    // The agent can be backing off after being denied before enrollment.
+    const waitMs = Math.max(0, Math.min(55_000, Date.parse(vm.agentDeadline) - Date.now()));
+    const signal = AbortSignal.timeout(waitMs);
+    try {
+      for (;;) {
+        checkInterrupted();
+        if (signal.aborted) throw signal.reason;
+        const status = await request(state.workerUrl, { "x-relay-token": state.relayToken },
+          "GET", `/agent/status?tunnel=${segment(vm.tunnelId)}`, undefined, undefined, signal);
+        if (status.connected === true) break;
+        await delay(1_000, undefined, { signal });
+      }
+    } catch (error) {
+      if (signal.aborted) throw new Error(`VM ${vm.index} agent did not connect to the relay before the readiness deadline`, { cause: error });
+      throw error;
+    }
+  }
   const marker = `WORKSSH_READY_${state.id}_${vm.index}`;
   const output = await run("ssh", ["-T", ...sshArgs(vm), `printf '%s' ${quote(marker)}`], { timeout: 40_000 });
   if (!output.includes(marker)) throw new Error(`VM ${vm.index} SSH readiness challenge failed`);

@@ -53,10 +53,10 @@ async function waitForHealth() {
   throw new Error(`local Worker did not become healthy\n${logs}`);
 }
 
-function connect(role, suppliedToken = token) {
+function connect(role, suppliedToken = token, tunnelId = tunnel) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(
-      `ws://127.0.0.1:${port}/connect?tunnel=${tunnel}&role=${role}`,
+      `ws://127.0.0.1:${port}/connect?tunnel=${tunnelId}&role=${role}`,
       { headers: { "x-relay-token": suppliedToken }, maxPayload: 1_500_000 },
     );
     socket.once("open", () => resolve(socket));
@@ -127,6 +127,20 @@ async function main() {
   assert.equal((await agentPoll(digest)).status, 401);
   assert.equal((await agentPoll(token)).status, 401);
   assert.equal((await agentPoll(agentToken)).status, 200);
+  const agentStatus = (credential) => fetch(
+    `http://127.0.0.1:${port}/agent/status?tunnel=${enrolledTunnel}`,
+    { headers: { "x-relay-token": credential } },
+  );
+  assert.equal((await agentStatus(agentToken)).status, 401);
+  const waiting = await agentStatus(token);
+  assert.equal(waiting.status, 200);
+  assert.equal((await waiting.json()).connected, false);
+  const enrolledAgent = await connect("agent", agentToken, enrolledTunnel);
+  try {
+    assert.equal((await (await agentStatus(token)).json()).connected, true);
+  } finally {
+    enrolledAgent.close(1000);
+  }
 
   const agent = await connect("agent");
   const agentReady = waitFor(agent, (text) => JSON.parse(text).type === "peer-ready");
