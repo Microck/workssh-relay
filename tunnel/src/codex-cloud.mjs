@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { ApiError, CLOUD, RUNTIMES, CLOUDFLARE, request, privateJson, readPrivateJson, cloudCredentials, cloudflareCredentials, redact, CloudConnection } from "./cloud-api.mjs";
+import { ApiError, CLOUD, RUNTIMES, CLOUDFLARE, request, privateJson, readPrivateJson, cloudCredentials, cloudflareCredentials, redact, recordAgentTokenDigest, CloudConnection } from "./cloud-api.mjs";
 import { agentLaunchCommand, canonicalHostKey } from "./cloud-agent.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -183,22 +183,11 @@ async function up(count) {
   const config = await cloud("POST", "/v1/environment-configs", {
     name: state.configName, repositories: [{ repository_id: repositoryId, ref: "main" }],
     network_policy: { type: "unrestricted" }, share_settings: "private", start_onboarding: false,
-    runtime_requirements: [{ source: { type: "user_provided" }, optional: false, delivery: { type: "direct_environment_variable", variable_name: state.variableName } }],
   });
   state.configId = config.id;
   state.configPending = false;
   save();
-  const readback = await cloud("GET", `/v1/environment-configs/${segment(state.configId)}`);
-  if (!readback.runtime_requirements?.some((r) => r.delivery?.variable_name === state.variableName)) throw new Error("Initial published config did not retain the secure variable requirement");
   checkInterrupted();
-  state.vaultPending = true;
-  save();
-  const vault = await cloud("POST", "/v1/personal-secrets", {
-    namespace: "not_sensitive", secrets: [{ name: state.variableName, env_var: state.variableName, value: state.relayToken, target: { type: "environment_config_ids", ids: [state.configId] } }],
-  });
-  state.vaultId = vault.secrets[0].id;
-  state.vaultPending = false;
-  save();
   const socket = await rpc();
   for (let index = 1; index <= count; index++) {
     checkInterrupted();
@@ -224,18 +213,11 @@ async function up(count) {
 
 export function setupCommand(vm, restarting, session = state) {
   const launch = agentLaunchCommand({ deadline: vm.pendingAgentDeadline, ...(restarting ? { expectedHostKey: canonicalHostKey(vm.hostPublicKey) } : {}) });
-  // The setup model copies this heredoc by hand, so the script must not repeat
-  // the long per-session secret name. A run mistyped one character of
-  // WORKSSH_<SESSION_ID> and `set -u` aborted before installation. Derive the
-  // name from the scratch root instead: /tmp/workssh-<session id>-<index>.
-  const secretVariable = `WORKSSH_$(printf %s "\${WORKSSH_SETUP_SCRATCH##*/}" | cut -d- -f2 | tr a-f A-F)`;
-  if (!restarting && session.variableName !== `WORKSSH_${path.basename(vm.scratch).split("-")[1]?.toUpperCase()}`) throw new Error("Scratch root does not carry the session secret identity");
   const installation = restarting ? [] : [
-    `workssh_secret_var="${secretVariable}"`,
-    `workssh_secret=$(printenv "$workssh_secret_var" || true)`,
-    `if [ -z "$workssh_secret" ]; then echo vault_var_present=false; exit 1; fi`,
-    `echo vault_var_present=true`,
-    `export WORKSSH_RELAY_TOKEN="$workssh_secret"`,
+    `WORKSSH_RELAY_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n')`,
+    `if [ "\${#WORKSSH_RELAY_TOKEN}" -lt 64 ]; then echo token_generated=false; exit 1; fi`,
+    `echo token_generated=true`,
+    `export WORKSSH_RELAY_TOKEN`,
     `export WORKSSH_WORKER_URL=${quote(session.workerUrl)} WORKSSH_TUNNEL_ID=${quote(vm.tunnelId)} WORKSSH_PUBLIC_KEY=${quote(session.publicKey)} WORKSSH_STATE_DIR="$WORKSSH_SETUP_SCRATCH/state"`,
     `mkdir -p -- "$WORKSSH_SETUP_SCRATCH"`,
     `export npm_config_cache="$WORKSSH_SETUP_SCRATCH/npm-cache" npm_config_userconfig="$WORKSSH_SETUP_SCRATCH/npm-user" npm_config_globalconfig="$WORKSSH_SETUP_SCRATCH/npm-global"`,
@@ -245,9 +227,16 @@ export function setupCommand(vm, restarting, session = state) {
     `git -C "$WORKSSH_SETUP_SCRATCH/repo" checkout --quiet ${agentRevision}`,
     `bash "$WORKSSH_SETUP_SCRATCH/repo/scripts/install-agent.sh"`,
   ];
+  const reportDigest = `node --input-type=module - "$WORKSSH_SETUP_SCRATCH/state/agent.json" <<'WORKSSH_AGENT_DIGEST'
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+const { relayToken } = JSON.parse(readFileSync(process.argv[2], "utf8"));
+if (!/^[a-f0-9]{64}$/.test(relayToken)) throw new Error("Expected a random agent token");
+console.log("WORKSSH_AGENT_TOKEN_SHA256=" + createHash("sha256").update(relayToken).digest("hex"));
+WORKSSH_AGENT_DIGEST`;
   // Keep the UUID-bearing root literal in one place. The model previously
   // mistyped a repeated npm path while leaving mkdir's path unchanged.
-  const script = ["set -euo pipefail", `export WORKSSH_SETUP_SCRATCH=${quote(vm.scratch)}`, ...installation, launch, "hostname"].join("\n");
+  const script = ["set -euo pipefail", `export WORKSSH_SETUP_SCRATCH=${quote(vm.scratch)}`, ...installation, ...(vm.readyAt ? [] : [reportDigest]), launch, "hostname"].join("\n");
   const seconds = Math.max(1, Math.floor((Date.parse(vm.pendingAgentDeadline) - Date.now()) / 1000));
   return `timeout --signal=TERM --kill-after=5s ${seconds}s bash <<'WORKSSH_SETUP'\n${script}\nWORKSSH_SETUP`;
 }
@@ -281,13 +270,16 @@ async function observeSetup(vm) {
     for (let attempt = 0; attempt < 150; attempt++) {
       const turns = (await cloud("GET", `/v2/threads/${segment(vm.threadId)}/turns?limit=1&sortDirection=desc&itemsView=full`)).data;
       const turn = turns[0];
+      if (turn && turn.id !== vm.turnId) throw new Error(`VM ${vm.index} setup turn changed during observation`);
       if (turn && turn.status !== "inProgress") {
         const messages = turn.items.filter((item) => item.type === "agentMessage").map((item) => item.text).join("\n");
         const output = [messages, ...turn.items.filter((item) => item.type === "commandExecution").map((item) => item.aggregatedOutput ?? "")].join("\n");
         const hostKey = output.match(/HOST_PUBLIC_KEY=(ssh-ed25519\s+[A-Za-z0-9+/=]+)/);
         const launch = output.match(/WORKSSH_AGENT=(\{[^\r\n]+\})/);
         const report = launch ? JSON.parse(launch[1]) : undefined;
-        return { status: turn.status, message: messages, hostPublicKey: hostKey?.[1], agentProcess: report && { deadline: report.deadline, wrapperPid: report.wrapperPid } };
+        const result = { status: turn.status, message: messages, hostPublicKey: hostKey?.[1], agentProcess: report && { deadline: report.deadline, wrapperPid: report.wrapperPid } };
+        for (const item of turn.items) recordAgentTokenDigest(result, item);
+        return result;
       }
       await delay(2_000);
     }
@@ -300,6 +292,13 @@ async function finishSetup(vm) {
   if (result.status !== "completed" || !result.hostPublicKey) throw new Error(`VM ${vm.index} did not report a host key: ${result.message ?? result.status}`);
   if (vm.hostPublicKey && canonicalHostKey(vm.hostPublicKey) !== canonicalHostKey(result.hostPublicKey)) throw new Error(`VM ${vm.index} host key changed; refusing automatic acceptance. Use down and create a fresh session`);
   if (!result.agentProcess || !Number.isFinite(Date.parse(result.agentProcess.deadline)) || Date.parse(result.agentProcess.deadline) > Date.parse(vm.pendingAgentDeadline)) throw new Error(`VM ${vm.index} did not confirm a bounded agent launch; inspect its task before retrying`);
+  if (!vm.readyAt) {
+    if (!result.agentTokenDigest) throw new Error(`VM ${vm.index} setup command did not report its agent token digest`);
+    await request(state.workerUrl, {
+      "x-relay-token": state.relayToken,
+      "x-relay-agent-digest": result.agentTokenDigest,
+    }, "POST", `/enroll?tunnel=${segment(vm.tunnelId)}`);
+  }
   vm.hostPublicKey = canonicalHostKey(result.hostPublicKey);
   vm.agentDeadline = result.agentProcess.deadline;
   delete vm.pendingAgentDeadline;
@@ -719,7 +718,7 @@ async function main() {
   if (command === "keepalive" && ["allow-credits", "count", "hold-seconds", "vm", "yes", "cloudflare-env", "account-id"].some((key) => options[key] !== undefined)) throw new UsageError("keepalive accepts only --state-dir, --auth-file and --json");
   if (options["dry-run"]) {
     if (command !== "up") throw new UsageError("--dry-run is supported only for up");
-    console.log(JSON.stringify({ command, model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, agentDeadline, resources: ["private environment config", "scoped vault value", "dedicated Worker/SQLite namespace", `${count} independent VM/setup tasks`], mutates: false }, null, 2));
+    console.log(JSON.stringify({ command, model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, agentDeadline, resources: ["private environment config", "dedicated Worker/SQLite namespace", `${count} independent VM/setup tasks`], mutates: false }, null, 2));
     return;
   }
   if (!options["state-dir"]) throw new UsageError("--state-dir PATH is required");
@@ -728,7 +727,7 @@ async function main() {
   if (command === "up") {
     fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
     fs.mkdirSync(directory, { mode: 0o700 });
-    state = { version: 1, id: crypto.randomBytes(12).toString("hex"), model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, phase: "creating", vms: [], relayToken: crypto.randomBytes(32).toString("hex") };
+    state = { version: 1, id: process.env.WORKSSH_SESSION_ID || crypto.randomBytes(12).toString("hex"), model: options.model ?? "gpt-6-luna", count, lifetimeMinutes: lifetime, phase: "creating", vms: [], relayToken: crypto.randomBytes(32).toString("hex") };
     state.configName = `WorkSSH ${state.id}`;
     state.variableName = `WORKSSH_${state.id.toUpperCase()}`;
     state.workerName = `workssh-${state.id}`;

@@ -108,6 +108,26 @@ async function main() {
     return error.statusCode === 401;
   });
 
+  const agentToken = crypto.randomBytes(32).toString("hex");
+  const digest = crypto.createHash("sha256").update(agentToken).digest("hex");
+  const enrolledTunnel = crypto.randomBytes(16).toString("hex");
+  const enroll = (credential, agentDigest = digest) => fetch(
+    `http://127.0.0.1:${port}/enroll?tunnel=${enrolledTunnel}`,
+    { method: "POST", headers: { "x-relay-token": credential, "x-relay-agent-digest": agentDigest } },
+  );
+  const agentPoll = (credential) => fetch(
+    `http://127.0.0.1:${port}/poll/recv?tunnel=${enrolledTunnel}`,
+    { headers: { "x-relay-token": credential } },
+  );
+  assert.equal((await agentPoll(agentToken)).status, 401);
+  assert.equal((await enroll(agentToken)).status, 401);
+  assert.equal((await enroll(token)).status, 200);
+  assert.equal((await enroll(token)).status, 200);
+  assert.equal((await enroll(token, "a".repeat(64))).status, 409);
+  assert.equal((await agentPoll(digest)).status, 401);
+  assert.equal((await agentPoll(token)).status, 401);
+  assert.equal((await agentPoll(agentToken)).status, 200);
+
   const agent = await connect("agent");
   const agentReady = waitFor(agent, (text) => JSON.parse(text).type === "peer-ready");
   const client = await connect("client");

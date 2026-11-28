@@ -11,15 +11,14 @@ import http from "node:http";
 import { setupCommand } from "../src/codex-cloud.mjs";
 
 async function fixture(t) {
-  // Production scratch roots are /tmp/workssh-<session id>-<index>; the setup
-  // script derives the secret variable name from that shape.
+  // Use the same scratch-root shape as production.
   const scratch = path.join(os.tmpdir(), `workssh-${crypto.randomBytes(12).toString("hex")}-1`);
   await fs.mkdir(scratch, { mode: 0o700 });
   const state = path.join(scratch, "state");
   const source = path.join(scratch, "repo/tunnel/src");
   await fs.mkdir(state, { mode: 0o700 });
   await fs.mkdir(source, { recursive: true });
-  await fs.writeFile(path.join(state, "agent.json"), "{}", { mode: 0o600 });
+  await fs.writeFile(path.join(state, "agent.json"), JSON.stringify({ relayToken: crypto.randomBytes(32).toString("hex") }), { mode: 0o600 });
   await fs.writeFile(path.join(state, "host_key.pub"), "ssh-ed25519 QUFBQQ== fixture-comment\n");
   // Real disposable processes model a supervisor and its child, not a cloud API.
   await fs.writeFile(path.join(source, "supervisor.mjs"), `
@@ -114,6 +113,7 @@ test("fresh setup derives every installation path from one scratch root despite 
 set -eu
 test -f "$npm_config_userconfig"
 test -f "$npm_config_globalconfig"
+node -e 'require("node:fs").writeFileSync(process.env.WORKSSH_STATE_DIR + "/agent.json", JSON.stringify({ relayToken: process.env.WORKSSH_RELAY_TOKEN }))'
 printf '%s\\n' "$npm_config_cache" "$npm_config_userconfig" "$npm_config_globalconfig" "$WORKSSH_STATE_DIR" > "$WORKSSH_STATE_DIR/installation-paths"
 `);
   const bin = path.join(scratch, "bin");
@@ -141,9 +141,7 @@ fi
   await once(server, "listening");
   t.after(() => new Promise(resolve => server.close(resolve)));
   const deadline = new Date(Date.now() + 10_000).toISOString();
-  const secretVariable = `WORKSSH_${path.basename(scratch).split("-")[1].toUpperCase()}`;
   const command = setupCommand({ scratch, tunnelId: "fixture-tunnel", pendingAgentDeadline: deadline }, false, {
-    variableName: secretVariable,
     workerUrl: `http://127.0.0.1:${server.address().port}`,
     publicKey: "ssh-ed25519 QUFBQQ==",
   });
@@ -151,7 +149,7 @@ fi
   // literal paths in the npm assignment acquire a different scratch suffix.
   const copied = command.replace(/^export npm_config_[^\n]+/gm, line => line.replaceAll(scratch, scratch + "-mistyped"));
   const child = spawn("bash", ["-c", copied], {
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE_REPOSITORY: repository, [secretVariable]: "fixture-only" },
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE_REPOSITORY: repository },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "", stderr = "";
@@ -165,6 +163,10 @@ fi
     path.join(scratch, "npm-cache"), path.join(scratch, "npm-user"), path.join(scratch, "npm-global"), state,
   ]);
   assert.match(stdout, /HOST_PUBLIC_KEY=ssh-ed25519 QUFBQQ==\n/);
+  const { relayToken } = JSON.parse(await fs.readFile(path.join(state, "agent.json"), "utf8"));
+  const digest = crypto.createHash("sha256").update(relayToken).digest("hex");
+  assert.ok(stdout.includes(`WORKSSH_AGENT_TOKEN_SHA256=${digest}\n`));
+  assert.ok(!stdout.includes(relayToken));
   assert.equal(JSON.parse(launch[1]).deadline, deadline);
   await assert.rejects(fs.access(scratch + "-mistyped"), { code: "ENOENT" });
 });

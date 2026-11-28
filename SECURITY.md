@@ -8,9 +8,12 @@ platform restrictions.
 
 ## Threat model
 
-The Cloudflare Worker authenticates both WebSocket peers with a shared relay
-token and groups them by an opaque tunnel ID. It forwards an SSH byte stream;
-SSH provides end-to-end encryption and server/client authentication.
+The Cloudflare Worker authenticates relay peers and groups them by an opaque
+tunnel ID. Self-hosted Workers use a shared token by default and can set
+`RELAY_AGENT_TOKEN` to require a separate agent credential. For Codex Cloud,
+the controller approves each VM's agent token digest for its tunnel before
+connecting. Only the controller token grants client access. SSH provides
+end-to-end encryption and server/client authentication.
 
 The relay token is not a substitute for SSH authentication. Treat it as a
 secret anyway: anyone who has both the token and tunnel ID can join the byte

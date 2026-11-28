@@ -1,7 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 
 interface Env {
-  RELAY_TOKEN: string;
+  /** Controller-only credential. Opens tunnel clients and may also present as an agent. */
+  RELAY_TOKEN?: string;
+  /** Shared agent credential for self-hosted relays that separate agent and client secrets. */
+  RELAY_AGENT_TOKEN?: string;
   TUNNELS: DurableObjectNamespace<TunnelRoom>;
 }
 
@@ -14,6 +17,7 @@ const MAX_TEXT_FRAME = 1_500_000;
 const MAX_POLL_QUEUE_BYTES = 4_000_000;
 const POLL_AGENT_TTL_MS = 15_000;
 const TUNNEL_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const SHA256_RE = /^[a-f0-9]{64}$/;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -25,19 +29,13 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
+async function secretDigest(secret: string): Promise<ArrayBuffer> {
+  return crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+}
+
 async function sameSecret(candidate: string, expected: string): Promise<boolean> {
-  const bytes = new TextEncoder();
-  const [left, right] = await Promise.all([
-    crypto.subtle.digest("SHA-256", bytes.encode(candidate)),
-    crypto.subtle.digest("SHA-256", bytes.encode(expected)),
-  ]);
-  const a = new Uint8Array(left);
-  const b = new Uint8Array(right);
-  let difference = a.length ^ b.length;
-  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-    difference |= (a[index] ?? 0) ^ (b[index] ?? 0);
-  }
-  return difference === 0;
+  const [left, right] = await Promise.all([secretDigest(candidate), secretDigest(expected)]);
+  return crypto.subtle.timingSafeEqual(left, right);
 }
 
 function control(type: string): string {
@@ -53,11 +51,12 @@ export default {
     }
 
     const isWebSocket = request.method === "GET" && url.pathname === "/connect";
+    const isEnrollment = request.method === "POST" && url.pathname === "/enroll";
     const isPoll = (
       (request.method === "GET" && url.pathname === "/poll/recv")
       || (request.method === "POST" && url.pathname === "/poll/send")
     );
-    if (!isWebSocket && !isPoll) {
+    if (!isWebSocket && !isPoll && !isEnrollment) {
       return json({ ok: false, error: "not_found" }, 404);
     }
 
@@ -66,24 +65,65 @@ export default {
     }
 
     const suppliedToken = request.headers.get("x-relay-token") ?? "";
-    if (!env.RELAY_TOKEN || !(await sameSecret(suppliedToken, env.RELAY_TOKEN))) {
-      return json({ ok: false, error: "unauthorized" }, 401);
-    }
 
+    // Resolve the role before authenticating: the two roles hold different
+    // credentials. An agent token is scoped to agent duties only.
     const tunnel = url.searchParams.get("tunnel") ?? "";
-    const role = isPoll ? "agent" : (url.searchParams.get("role") ?? "");
+    const role = isEnrollment ? "client" : isPoll ? "agent" : url.searchParams.get("role");
     if (!TUNNEL_RE.test(tunnel) || (role !== "agent" && role !== "client")) {
       return json({ ok: false, error: "invalid_parameters" }, 400);
     }
 
+    // Only the controller can access the client role or approve an agent digest.
+    const controllerCredential = env.RELAY_TOKEN ?? "";
+    if (role === "client" && !(controllerCredential !== "" && await sameSecret(suppliedToken, controllerCredential))) {
+      return json({ ok: false, error: "unauthorized" }, 401);
+    }
+
     const room = env.TUNNELS.getByName(tunnel);
+    if (isEnrollment) {
+      const digest = request.headers.get("x-relay-agent-digest") ?? "";
+      if (!SHA256_RE.test(digest)) return json({ ok: false, error: "invalid_digest" }, 400);
+      if (env.RELAY_AGENT_TOKEN !== undefined || !await room.enrollAgent(digest)) {
+        return json({ ok: false, error: "enrollment_conflict" }, 409);
+      }
+      return json({ ok: true });
+    }
     return room.fetch(request);
   },
 } satisfies ExportedHandler<Env>;
 
 export class TunnelRoom extends DurableObject<Env> {
+  enrollAgent(digest: string): Promise<boolean> {
+    const bytes = new Uint8Array(digest.length / 2);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = Number.parseInt(digest.slice(index * 2, index * 2 + 2), 16);
+    }
+    return this.ctx.storage.transaction(async (storage) => {
+      const existing = await storage.get<ArrayBuffer>("agent-token-digest");
+      if (existing !== undefined) return crypto.subtle.timingSafeEqual(existing, bytes);
+      await storage.put("agent-token-digest", bytes.buffer);
+      return true;
+    });
+  }
+
+  private async agentAuthorized(supplied: string): Promise<boolean> {
+    const configured = this.env.RELAY_AGENT_TOKEN;
+    if (configured !== undefined) return !!configured && await sameSecret(supplied, configured);
+    const digest = await this.ctx.storage.get<ArrayBuffer>("agent-token-digest");
+    if (digest !== undefined) {
+      return crypto.subtle.timingSafeEqual(await secretDigest(supplied), digest);
+    }
+    const expected = this.env.RELAY_TOKEN;
+    return !!expected && await sameSecret(supplied, expected);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const agentPath = url.pathname.startsWith("/poll/") || url.searchParams.get("role") === "agent";
+    if (agentPath && !(await this.agentAuthorized(request.headers.get("x-relay-token") ?? ""))) {
+      return json({ ok: false, error: "unauthorized" }, 401);
+    }
     if (url.pathname === "/poll/recv" && request.method === "GET") {
       return this.pollReceive();
     }
